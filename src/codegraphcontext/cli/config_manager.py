@@ -44,6 +44,13 @@ DEFAULT_CONFIG = {
     "SCIP_INDEXER": "false",
     "SCIP_LANGUAGES": "python,typescript,go,rust,java",
     "SKIP_EXTERNAL_RESOLUTION": "false",
+    # Java custom service dispatch (reflection-based call resolution)
+    "JAVA_SERVICE_ANNOTATION": "",
+    "JAVA_SERVICE_ANNOTATION_ATTR": "serviceName",
+    "JAVA_SERVICE_EXECUTOR_CLASS": "",
+    "JAVA_SERVICE_EXECUTOR_METHOD": "execute",
+    "JAVA_SERVICE_PARAM_CLASS": "",
+    "JAVA_SERVICE_PARAM_SET_METHOD": "setServiceName",
 }
 
 # Configuration key descriptions
@@ -71,6 +78,12 @@ CONFIG_DESCRIPTIONS = {
     "SCIP_INDEXER": "Use SCIP-based indexing for higher accuracy call/inheritance resolution (requires scip-<lang> tools installed)",
     "SCIP_LANGUAGES": "Comma-separated languages to index via SCIP when SCIP_INDEXER=true (python,typescript,go,rust,java)",
     "SKIP_EXTERNAL_RESOLUTION": "Skip resolution attempts for external library method calls (recommended for enterprise large Java/Spring codebases)",
+    "JAVA_SERVICE_ANNOTATION": "Java: Annotation name that marks service methods for reflection dispatch (e.g. MyService)",
+    "JAVA_SERVICE_ANNOTATION_ATTR": "Java: Attribute on the service annotation that holds the service name key (e.g. serviceName)",
+    "JAVA_SERVICE_EXECUTOR_CLASS": "Java: Comma-separated executor class names that dispatch service calls via reflection (e.g. ServiceExecutor,TransactionalServiceExecutor)",
+    "JAVA_SERVICE_EXECUTOR_METHOD": "Java: Comma-separated method names on executor classes that trigger dispatch (e.g. execute,executeInNewTx)",
+    "JAVA_SERVICE_PARAM_CLASS": "Java: Parameter/context class passed to service methods (e.g. SP)",
+    "JAVA_SERVICE_PARAM_SET_METHOD": "Java: Method on param class that sets the target service name (e.g. setServiceName)",
 }
 
 # Valid values for each config key

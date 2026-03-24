@@ -733,6 +733,54 @@ class GraphBuilder:
                             MERGE (caller)-[:CALLS {line_number: $line_number, args: $args, full_call_name: $full_call_name}]->(called)
                         """, call_params)
 
+    def _create_service_dispatch_edges(self, all_file_data: list[Dict]):
+        """Create CALLS edges for reflection-based service dispatch patterns.
+
+        Runs after all files are indexed. For each call that has `service_dispatch_name`
+        set (detected by the Java parser), finds the Function node whose `service_name`
+        property matches and creates a direct CALLS edge from the caller to that target.
+        """
+        executor_class = get_config_value("JAVA_SERVICE_EXECUTOR_CLASS") or ""
+        if not executor_class:
+            return  # Feature disabled
+
+        debug_log("Resolving service dispatch edges...")
+        resolved = 0
+
+        with self.driver.session() as session:
+            for file_data in all_file_data:
+                if file_data.get("lang") != "java":
+                    continue
+                caller_file_path = str(Path(file_data["path"]).resolve())
+                for call in file_data.get("function_calls", []):
+                    dispatch_name = call.get("service_dispatch_name")
+                    if not dispatch_name:
+                        continue
+                    ctx = call.get("context")
+                    if not ctx or len(ctx) < 3 or ctx[0] is None:
+                        continue
+                    caller_name, _, caller_line = ctx
+                    self._safe_run_create(session, """
+                        MATCH (caller:Function {name: $caller_name, path: $caller_file_path})
+                        MATCH (target:Function {service_name: $dispatch_name})
+                        MERGE (caller)-[:CALLS {
+                            line_number: $line_number,
+                            via_service_dispatch: true,
+                            service_name: $dispatch_name,
+                            full_call_name: $dispatch_name
+                        }]->(target)
+                        RETURN count(*) as created
+                    """, {
+                        "caller_name": caller_name,
+                        "caller_file_path": caller_file_path,
+                        "dispatch_name": dispatch_name,
+                        "line_number": call["line_number"],
+                    })
+                    resolved += 1
+
+        if resolved:
+            debug_log(f"Service dispatch edges resolved: {resolved}")
+
     def _create_all_function_calls(self, all_file_data: list[Dict], imports_map: dict):
         """Create CALLS relationships for all functions after all files have been processed."""
         debug_log(f"_create_all_function_calls called with {len(all_file_data)} files")
@@ -1301,7 +1349,8 @@ class GraphBuilder:
 
             self._create_all_inheritance_links(all_file_data, imports_map)
             self._create_all_function_calls(all_file_data, imports_map)
-            
+            self._create_service_dispatch_edges(all_file_data)
+
             if job_id:
                 self.job_manager.update_job(job_id, status=JobStatus.COMPLETED, end_time=datetime.now())
         except Exception as e:

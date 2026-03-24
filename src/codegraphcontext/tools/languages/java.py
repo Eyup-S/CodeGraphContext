@@ -1,8 +1,10 @@
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 import re
+from collections import defaultdict
 from codegraphcontext.utils.debug_log import debug_log, info_logger, error_logger, warning_logger
 from codegraphcontext.utils.tree_sitter_manager import execute_query
+from codegraphcontext.cli.config_manager import get_config_value
 
 JAVA_QUERIES = {
     "functions": """
@@ -106,6 +108,9 @@ class JavaTreeSitterParser:
                     # results for variables query
                     parsed_variables = self._parse_variables(results, source_code, path)
 
+            # Detect reflection-based service dispatch patterns (if configured)
+            self._detect_service_dispatch_calls(parsed_calls)
+
             return {
                 "path": str(path),
                 "functions": parsed_functions,
@@ -154,6 +159,43 @@ class JavaTreeSitterParser:
         if not node: return ""
         return node.text.decode("utf-8")
 
+    def _extract_method_annotations(self, method_node: Any) -> list:
+        """Extract annotations from a method's modifiers node.
+
+        Returns a list of dicts: [{"name": "MyService", "attrs": {"serviceName": "MyEnum.Val1"}}, ...]
+        """
+        annotations = []
+        modifiers = method_node.child_by_field_name("modifiers")
+        if not modifiers:
+            return annotations
+
+        for child in modifiers.children:
+            if child.type == "marker_annotation":
+                # e.g. @Override — no arguments
+                name_node = child.child_by_field_name("name")
+                if name_node:
+                    annotations.append({"name": self._get_node_text(name_node), "attrs": {}})
+            elif child.type == "annotation":
+                # e.g. @MyService(serviceName = MyServiceEnum.MyService1)
+                name_node = child.child_by_field_name("name")
+                if not name_node:
+                    continue
+                ann_name = self._get_node_text(name_node)
+                attrs = {}
+                args_node = child.child_by_field_name("arguments")
+                if args_node:
+                    for arg in args_node.children:
+                        if arg.type == "element_value_pair":
+                            key_node = arg.child_by_field_name("key")
+                            val_node = arg.child_by_field_name("value")
+                            if key_node and val_node:
+                                attrs[self._get_node_text(key_node)] = self._get_node_text(val_node)
+                        elif arg.type not in ("(", ")", ","):
+                            # Shorthand single-value: @Foo("value")
+                            attrs["value"] = self._get_node_text(arg)
+                annotations.append({"name": ann_name, "attrs": attrs})
+        return annotations
+
     def _parse_functions(self, captures: list, source_code: str, path: Path) -> list[Dict[str, Any]]:
         functions = []
         # Group by node identity or stable key to avoid duplicates
@@ -196,9 +238,20 @@ class JavaTreeSitterParser:
                             "class_context": context_name if context_type and "class" in context_type else None
                         }
 
+                        # Extract service dispatch annotation if configured
+                        service_ann = get_config_value("JAVA_SERVICE_ANNOTATION") or ""
+                        service_ann_attr = get_config_value("JAVA_SERVICE_ANNOTATION_ATTR") or "serviceName"
+                        if service_ann:
+                            for ann in self._extract_method_annotations(node):
+                                if ann["name"] == service_ann:
+                                    sn = ann["attrs"].get(service_ann_attr, "")
+                                    if sn:
+                                        func_data["service_name"] = sn
+                                    break
+
                         if self.index_source:
                             func_data["source"] = source_text
-                        
+
                         functions.append(func_data)
                         
                 except Exception as e:
@@ -422,6 +475,65 @@ class JavaTreeSitterParser:
 
         return calls
     
+
+    def _detect_service_dispatch_calls(self, parsed_calls: list) -> list:
+        """Detect reflection-based service dispatch patterns and annotate calls.
+
+        For each method scope, looks for the pattern:
+            sp.setServiceName(MyServiceEnum.SomeName);
+            ServiceExecutor.execute(sp);
+
+        When found, sets `service_dispatch_name` on the executor call so the graph
+        builder can later create a direct CALLS edge to the annotated service method.
+
+        Returns the same list (mutated in place) for convenience.
+        """
+        # Support comma-separated lists: "ServiceExecutor,TransactionalServiceExecutor"
+        executor_classes = {
+            c.strip() for c in (get_config_value("JAVA_SERVICE_EXECUTOR_CLASS") or "").split(",") if c.strip()
+        }
+        executor_methods = {
+            m.strip() for m in (get_config_value("JAVA_SERVICE_EXECUTOR_METHOD") or "execute").split(",") if m.strip()
+        }
+        set_method = get_config_value("JAVA_SERVICE_PARAM_SET_METHOD") or "setServiceName"
+
+        if not executor_classes:
+            return parsed_calls  # Feature disabled — no executor class configured
+
+        # Group calls by their enclosing method context
+        calls_by_context: dict = defaultdict(list)
+        for call in parsed_calls:
+            ctx = call.get("context")
+            # context is (name, type, line) tuple
+            if ctx and len(ctx) >= 3 and ctx[0] is not None:
+                calls_by_context[(ctx[0], ctx[2])].append(call)
+
+        for ctx_calls in calls_by_context.values():
+            # Single pass in source order so that variable reuse is handled correctly:
+            #   sp.setServiceName(A); executor.execute(sp);  → A
+            #   sp.setServiceName(B); executor.execute(sp);  → B
+            current_service_name_by_var: dict[str, str] = {}
+            for call in sorted(ctx_calls, key=lambda c: c["line_number"]):
+                if call["name"] == set_method:
+                    full = call.get("full_name", "")
+                    if "." in full:
+                        var_name = full.rsplit(".", 1)[0]
+                        args = call.get("args", [])
+                        if args:
+                            current_service_name_by_var[var_name] = args[0]
+                elif call["name"] in executor_methods:
+                    full = call.get("full_name", "")
+                    obj = full.split(".")[0] if "." in full else ""
+                    if obj not in executor_classes:
+                        continue
+                    args = call.get("args", [])
+                    if args and args[0] in current_service_name_by_var:
+                        call["service_dispatch_name"] = current_service_name_by_var[args[0]]
+                        debug_log(
+                            f"Service dispatch detected: {call['context'][0]} -> {call['service_dispatch_name']}"
+                        )
+
+        return parsed_calls
 
     def _extract_parameter_names(self, params_text: str) -> list[str]:
         params = []
